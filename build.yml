@@ -1,0 +1,184 @@
+name: Compilar meu emulador 3DS
+
+on:
+  workflow_dispatch:
+    inputs:
+      nome:
+        description: Nome do app
+        default: Meu3DS
+        required: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Descobrir a última versão do Azahar
+        id: azahar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh api repos/azahar-emu/azahar/releases/latest --jq .tag_name)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: azahar-emu/azahar
+          ref: ${{ steps.azahar.outputs.tag }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Instalar ferramentas
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools
+
+      - name: Personalizar
+        working-directory: src/android/app
+        env:
+          NOME: ${{ inputs.nome }}
+        run: |
+          # ID próprio: instala ao lado do Azahar oficial
+          sed -i -E 's/(applicationId = "[^"]+)"/\1.meu"/' build.gradle.kts
+          sed -i -E "s|(<string name=\"app_name\"[^>]*>)[^<]*(</string>)|\1$NOME\2|" src/main/res/values*/strings.xml
+          # Só ARM64 (celular), para compilar mais rápido
+          sed -i -E 's/("arm64-v8a"), *"x86_64"/\1/' build.gradle.kts
+          # Para aqui se o ID ou o nome não foram aplicados
+          grep -q '\.meu"' build.gradle.kts
+          grep -qF ">$NOME</string>" src/main/res/values/strings.xml
+
+      - name: Ícone de vidro e visual 3DS XL
+        working-directory: src/android/app
+        run: |
+          mkdir -p src/main/res/drawable src/main/res/mipmap-anydpi-v26 src/main/java/meu/skin
+          NS='xmlns:android="http://schemas.android.com/apk/res/android"'
+          VEC="<vector $NS android:width=\"108dp\" android:height=\"108dp\" android:viewportWidth=\"108\" android:viewportHeight=\"108\""
+          LID='M39,30h30a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-30a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z'
+          BASE='M39,56h30a5,5 0,0 1,5 5v12a5,5 0,0 1,-5 5h-30a5,5 0,0 1,-5 -5v-12a5,5 0,0 1,5 -5z'
+          TOP='M40,35h28v12h-28z'
+          BOT='M45,61h18v12h-18z'
+
+          cat > src/main/res/drawable/meu_bg.xml <<EOF
+          $VEC xmlns:aapt="http://schemas.android.com/aapt">
+            <path android:pathData="M0,0h108v108h-108z">
+              <aapt:attr name="android:fillColor">
+                <gradient android:startX="0" android:startY="0" android:endX="108" android:endY="108"
+                  android:startColor="#9BE7FF" android:endColor="#4A3FC7"/>
+              </aapt:attr>
+            </path>
+          </vector>
+          EOF
+
+          cat > src/main/res/drawable/meu_fg.xml <<EOF
+          $VEC>
+            <path android:pathData="$LID $BASE" android:fillColor="#55FFFFFF" android:strokeColor="#E6FFFFFF" android:strokeWidth="1.2"/>
+            <path android:pathData="$TOP $BOT" android:fillColor="#B31B1F4B"/>
+            <path android:pathData="M40,53h8v2h-8z M60,53h8v2h-8z" android:fillColor="#E6FFFFFF"/>
+            <path android:pathData="M36,33q2,-2 5,-2h22l-28,15z" android:fillColor="#40FFFFFF"/>
+          </vector>
+          EOF
+
+          cat > src/main/res/drawable/meu_mono.xml <<EOF
+          $VEC>
+            <path android:pathData="$LID $TOP $BASE $BOT" android:fillType="evenOdd" android:fillColor="#FFFFFF"/>
+          </vector>
+          EOF
+
+          cat > src/main/res/mipmap-anydpi-v26/meu3ds_icon.xml <<EOF
+          <adaptive-icon $NS>
+            <background android:drawable="@drawable/meu_bg"/>
+            <foreground android:drawable="@drawable/meu_fg"/>
+            <monochrome android:drawable="@drawable/meu_mono"/>
+          </adaptive-icon>
+          EOF
+
+          sed -i -E 's#android:(icon|roundIcon)="[^"]*"#android:\1="@mipmap/meu3ds_icon"#g' src/main/AndroidManifest.xml
+          grep -q meu3ds_icon src/main/AndroidManifest.xml
+
+          cat > src/main/java/meu/skin/Concha3ds.kt <<'EOF'
+          package meu.skin
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.util.AttributeSet
+          import android.view.View
+
+          // Carcaça estilo 3DS XL, com as duas telas vazadas (só em retrato)
+          class Concha3ds(context: Context, attrs: AttributeSet?) : View(context, attrs) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(c: Canvas) {
+                  if (width > height) return
+                  val k = width / 1080f
+                  fun r(x: Int, y: Int, w: Int, h: Int) = RectF(x * k, y * k, (x + w) * k, (y + h) * k)
+                  fun box(x: Int, y: Int, w: Int, h: Int, color: Long, radius: Int) {
+                      p.color = color.toInt()
+                      c.drawRoundRect(r(x, y, w, h), radius * k, radius * k, p)
+                  }
+                  fun dot(x: Int, y: Int, radius: Int, color: Long) {
+                      p.color = color.toInt()
+                      c.drawCircle(x * k, y * k, radius * k, p)
+                  }
+                  c.clipOutRect(r(100, 150, 880, 528))   // tela superior
+                  c.clipOutRect(r(220, 870, 640, 480))   // tela inferior
+                  c.drawColor(0xFF000000.toInt())
+                  box(12, 40, 1056, 690, 0xFF22345A, 60)   // tampa
+                  box(12, 790, 1056, 760, 0xFF22345A, 60)  // base
+                  box(150, 726, 780, 68, 0xFF3A4F7D, 34)   // dobradiça
+                  box(70, 120, 940, 588, 0xFF05070C, 24)
+                  box(200, 850, 680, 520, 0xFF05070C, 16)
+                  dot(540, 86, 9, 0xFF05070C)              // câmera
+                  for (y in 384..444 step 30) {            // alto-falantes
+                      dot(42, y, 7, 0xFF0D1426)
+                      dot(1038, y, 7, 0xFF0D1426)
+                  }
+                  dot(105, 955, 90, 0xFF17233F)    // Circle Pad
+                  dot(105, 1185, 90, 0xFF17233F)   // direcional
+                  dot(975, 1060, 90, 0xFF17233F)   // A B X Y
+                  p.textSize = 28 * k
+                  p.textAlign = Paint.Align.CENTER
+                  listOf("SELECT" to 390, "HOME" to 540, "START" to 690).forEach { (label, x) ->
+                      box(x - 66, 1415, 132, 58, 0xFF17233F, 29)
+                      p.color = 0xFF9FB0D8.toInt()
+                      c.drawText(label, x * k, 1454 * k, p)
+                  }
+              }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          import pathlib
+          n = 0
+          for f in pathlib.Path('src/main/res').rglob('*.xml'):
+              s = f.read_text(encoding='utf-8')
+              i = s.find('@+id/surface_emulation"')
+              if i < 0:
+                  continue
+              j = s.index('/>', i) + 2
+              view = '\n<meu.skin.Concha3ds android:layout_width="match_parent" android:layout_height="match_parent" />'
+              f.write_text(s[:j] + view + s[j:], encoding='utf-8')
+              n += 1
+          assert n, 'surface_emulation nao encontrado'
+          EOF
+
+      - name: Compilar
+        working-directory: src/android
+        run: ./gradlew assembleVanillaRelease
+
+      - name: Assinar, se preciso
+        working-directory: src/android/app/build/outputs/apk/vanilla/release
+        run: |
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          APK=$(ls *.apk | head -n 1)
+          if ! "$SIGNER" verify "$APK"; then
+            keytool -genkeypair -keystore k.jks -storepass android -keypass android \
+              -alias k -keyalg RSA -validity 10000 -dname CN=Meu
+            "$SIGNER" sign --ks k.jks --ks-pass pass:android "$APK"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meu-emulador-3ds
+          path: src/android/app/build/outputs/apk/vanilla/release/*.apk
